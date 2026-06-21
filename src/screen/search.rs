@@ -8,9 +8,9 @@ use iced::font;
 use iced::time::Duration;
 use iced::widget::{
     button, center, center_x, column, container, grid, operation, right, row, rule, scrollable,
-    space, text, text_input, value,
+    space, stack, text, text_input, value,
 };
-use iced::{Center, Element, Fill, Font, Right, Shrink, Task, Theme};
+use iced::{Center, Color, Element, Fill, Font, Right, Shrink, Task, Theme};
 use iced_palace::widget::ellipsized_text;
 
 use function::Binary;
@@ -21,6 +21,7 @@ pub struct Search {
     search_temperature: usize,
     is_searching: bool,
     mode: Mode,
+    pending_delete: Option<model::File>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +33,10 @@ pub enum Message {
     DetailsFetched(model::Id, Result<model::Details, Error>),
     FilesListed(model::Id, Result<model::Files, Error>),
     Boot(model::File),
+    DeleteFile(model::File),
+    CancelDelete,
+    ConfirmDelete(model::File),
+    FileDeleted(Result<(), Error>),
     Back,
 }
 
@@ -47,6 +52,7 @@ pub enum Mode {
 pub enum Action {
     None,
     Boot(model::File),
+    Deleted(model::File),
     Run(Task<Message>),
 }
 
@@ -59,6 +65,7 @@ impl Search {
                 search_temperature: 0,
                 is_searching: true,
                 mode: Mode::Search,
+                pending_delete: None,
             },
             Task::batch([
                 Task::perform(Model::list(), Message::ModelsListed),
@@ -154,6 +161,26 @@ impl Search {
                 Action::Run(operation::focus_next())
             }
             Message::Boot(file) => Action::Boot(file),
+            Message::DeleteFile(file) => {
+                self.pending_delete = Some(file);
+                Action::None
+            }
+            Message::CancelDelete => {
+                self.pending_delete = None;
+                Action::None
+            }
+            Message::ConfirmDelete(file) => {
+                self.pending_delete = None;
+                Action::Deleted(file)
+            }
+            Message::FileDeleted(result) => {
+                if let Err(error) = result {
+                    log::error!("Failed to delete model file: {error}");
+                }
+                // The library rescan already happened; if we were viewing
+                // the deleted model's details, go back to search
+                Action::Run(operation::focus_next())
+            }
             Message::DetailsFetched(_, Err(error)) | Message::FilesListed(_, Err(error)) => {
                 log::error!("{error}");
 
@@ -163,13 +190,56 @@ impl Search {
     }
 
     pub fn view<'a>(&'a self, library: &'a model::Library) -> Element<'a, Message> {
-        match &self.mode {
+        let content: Element<'_, _> = match &self.mode {
             Mode::Search => self.search(),
             Mode::Details {
                 model,
                 details,
                 files,
             } => self.details(model, details.as_ref(), files.as_ref(), library),
+        };
+
+        if let Some(file) = &self.pending_delete {
+            let model_id = format!("{}/{}", file.model.author(), file.model.name());
+            let description = format!(
+                "Are you sure you want to delete \"{model_id}\"?\n\n\
+                The model file will be removed from disk \
+                and will need to be downloaded again."
+            );
+
+            let dialog = container(
+                container(
+                    column![
+                        text("Delete downloaded model").size(18),
+                        text(description).size(14),
+                        row![
+                            space::horizontal(),
+                            button(text("Cancel"))
+                                .padding([8, 16])
+                                .on_press(Message::CancelDelete),
+                            button(text("Delete"))
+                                .padding([8, 16])
+                                .style(button::danger)
+                                .on_press(Message::ConfirmDelete(file.clone())),
+                        ]
+                        .spacing(10),
+                    ]
+                    .spacing(20)
+                    .max_width(400),
+                )
+                .padding(24)
+                .style(container::bordered_box),
+            )
+            .center_x(Fill)
+            .center_y(Fill)
+            .style(|_theme| container::Style {
+                background: Some(Color::from_rgba8(0, 0, 0, 0.5).into()),
+                ..container::Style::default()
+            });
+
+            stack![content, dialog].into()
+        } else {
+            content
         }
     }
 
@@ -352,12 +422,21 @@ impl Search {
             ]
             .spacing(2);
 
+            let delete = button(icon::trash().size(12).style(text::danger))
+                .padding(4)
+                .style(button::text)
+                .on_press(Message::DeleteFile(file.clone()));
+
             let is_active = match &self.mode {
                 Mode::Details { model, .. } => model == &file.model,
                 _ => false,
             };
 
-            sidebar::item(entry, is_active, || Message::Select(file.model.clone()))
+            row![
+                sidebar::item(entry, is_active, || Message::Select(file.model.clone())),
+                delete,
+            ]
+            .into()
         }));
 
         column![header, scrollable(library).spacing(10).height(Fill)]
@@ -446,38 +525,52 @@ pub fn view_files<'a>(
         let is_ready = library.files().contains(file);
 
         Some(
-            button(
-                row![
-                    is_ready.then(|| icon::check().style(text::primary).size(12)),
-                    text(variant)
-                        .font(Font::MONOSPACE)
-                        .size(12)
-                        .style(if is_ready {
-                            text::primary
-                        } else {
-                            text::default
-                        }),
-                    file.size.map(|size| value(size)
-                        .font(Font::MONOSPACE)
-                        .size(10)
-                        .style(text::secondary))
-                ]
-                .align_y(Center)
-                .spacing(5),
-            )
-            .on_press_with(|| Message::Boot(file.clone()))
-            .style(move |theme, status| {
-                let base = button::background(theme, status);
+            row![
+                button(
+                    row![
+                        is_ready.then(|| icon::check().style(text::primary).size(12)),
+                        text(variant)
+                            .font(Font::MONOSPACE)
+                            .size(12)
+                            .style(if is_ready {
+                                text::primary
+                            } else {
+                                text::default
+                            }),
+                        file.size.map(|size| value(size)
+                            .font(Font::MONOSPACE)
+                            .size(10)
+                            .style(text::secondary))
+                    ]
+                    .align_y(Center)
+                    .spacing(5),
+                )
+                .on_press_with(|| Message::Boot(file.clone()))
+                .style(move |theme, status| {
+                    let base = button::background(theme, status);
 
-                if is_ready {
-                    button::Style {
-                        border: base.border.color(theme.palette().primary).width(1),
-                        ..base
+                    if is_ready {
+                        button::Style {
+                            border: base.border.color(theme.palette().primary).width(1),
+                            ..base
+                        }
+                    } else {
+                        base
                     }
+                }),
+                if is_ready {
+                    Some(
+                        button(icon::trash().size(12).style(text::danger))
+                            .padding(4)
+                            .style(button::text)
+                            .on_press(Message::DeleteFile(file.clone())),
+                    )
                 } else {
-                    base
-                }
-            })
+                    None
+                },
+            ]
+            .align_y(Center)
+            .spacing(5)
             .into(),
         )
     }

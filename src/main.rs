@@ -134,6 +134,19 @@ impl Icebreaker {
                     match action {
                         search::Action::None => Task::none(),
                         search::Action::Run(task) => task.map(Message::Search),
+                        search::Action::Deleted(file) => Task::batch([
+                            Task::perform(
+                                {
+                                    let library = self.library.clone();
+                                    async move { library.delete_file(&file).await }
+                                },
+                                |_| Message::Search(search::Message::FileDeleted(Ok(()))),
+                            ),
+                            Task::perform(
+                                model::Library::scan(self.library.directory().clone()),
+                                Message::Scanned,
+                            ),
+                        ]),
                         search::Action::Boot(file) => {
                             let backend = self
                                 .system

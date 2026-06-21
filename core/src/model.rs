@@ -428,6 +428,21 @@ impl Library {
     pub fn files(&self) -> &[File] {
         &self.files
     }
+
+    pub async fn delete_file(&self, file: &File) -> Result<(), Error> {
+        let path = self.directory.0.join(file.relative_path());
+        fs::remove_file(&path).await?;
+
+        // Remove empty parent directories
+        if let Some(parent) = path.parent() {
+            let _ = fs::remove_dir(parent).await;
+        }
+        if let Some(grandparent) = path.parent().and_then(|p| p.parent()) {
+            let _ = fs::remove_dir(grandparent).await;
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
